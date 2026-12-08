@@ -1,0 +1,8 @@
+# Downloaded backups: each ISO contains every file and secret of the server.
+artifacts/
+
+# Your own inventory (server address, SSH key, excludes).
+# Start from inventory/hosts.example.yml.
+inventory/hosts.yml
+
+*.retry

@@ -1,0 +1,22 @@
+---
+backup_id: "{{ lookup('ansible.builtin.pipe', 'date +%F') }}"
+
+source_host: "{{ groups['source'] | first }}"
+artifacts_root: "{{ playbook_dir }}/../artifacts"
+
+rear_exclude:
+  - /var/tmp/*
+  - /var/log/journal/*
+rear_exclude_extra: []
+
+rear_exclude_mountpoints: []
+rear_exclude_components: []
+
+cleanup_remote: true
+
+vm_basefolder: "{{ lookup('ansible.builtin.env', 'HOME') }}/VirtualBox VMs"
+vm_memory_mb: 4096
+vm_cpus: 2
+vm_ssh_port: 2222      # must match restored_vm's ansible_port
+vm_http_port: 8080
+restore_timeout_s: 3600

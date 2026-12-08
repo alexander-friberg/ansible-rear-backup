@@ -1,0 +1,28 @@
+---
+# Copy to inventory/hosts.yml (gitignored) and fill in.
+all:
+  children:
+    source:
+      hosts:
+        server:
+          ansible_host: ""          # IP address or hostname of the server
+          ansible_user: root
+          # ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+
+          # Optional:
+          # rear_exclude_extra:
+          #   - /root/old-backups/*
+          # rear_exclude_mountpoints:
+          #   - /mnt/data
+          # rear_exclude_components:
+          #   - /dev/sdb
+          #   - fs:/mnt/data
+
+    restored:
+      hosts:
+        restored_vm:
+          ansible_host: 127.0.0.1
+          ansible_port: 2222        # must match vm_ssh_port
+          ansible_user: root
+          # ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"

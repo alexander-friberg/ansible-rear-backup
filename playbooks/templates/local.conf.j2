@@ -1,0 +1,34 @@
+# /etc/rear/local.conf, managed by Ansible (alienable).
+
+OUTPUT=ISO
+OUTPUT_URL=null
+ISO_DIR="/var/lib/rear/output"
+ISO_PREFIX="{{ iso_prefix }}"
+
+BACKUP=NETFS
+BACKUP_URL="iso:///backup"
+
+# Allows backup.tar.gz > 2 GiB (xorrisofs uses -iso-level 3).
+ISO_FILE_SIZE_LIMIT=0
+
+BACKUP_PROG_EXCLUDE=( "${BACKUP_PROG_EXCLUDE[@]}"
+{% for path in rear_exclude + rear_exclude_extra %}
+    '{{ path }}'
+{% endfor %}
+)
+
+EXCLUDE_MOUNTPOINTS+=( {% for m in rear_exclude_mountpoints %}'{{ m }}' {% endfor %})
+EXCLUDE_COMPONENTS+=( {% for c in rear_exclude_components %}'{{ c }}' {% endfor %})
+
+ISO_DEFAULT="automatic"
+ISO_RECOVER_MODE="unattended"
+USER_INPUT_TIMEOUT=30
+USER_INPUT_DISK_LAYOUT_PROCEED_RECOVERY="yes"
+
+KERNEL_CMDLINE="$KERNEL_CMDLINE noip"
+
+# libsystemd-shared is not found by ReaR's library resolver on systemd 255.
+LIBS+=( /usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-*.so )
+
+COPY_AS_IS+=( /usr/local/share/alienable )
+POST_RECOVERY_SCRIPT=( /usr/local/share/alienable/post-recovery.sh )

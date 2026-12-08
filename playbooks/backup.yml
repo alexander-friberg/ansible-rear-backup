@@ -1,0 +1,162 @@
+---
+- name: Back up the server with ReaR and download the ISO
+  hosts: source
+  gather_facts: false
+
+  vars:
+    iso_prefix: "alienable-{{ ansible_hostname }}-{{ backup_id }}"
+    iso_path: "/var/lib/rear/output/{{ iso_prefix }}.iso"
+    artifact_dir: "{{ artifacts_root }}/{{ inventory_hostname }}/{{ backup_id }}"
+
+  tasks:
+    - name: The server address must be set
+      ansible.builtin.assert:
+        that: ansible_host | default('') | length > 0
+        fail_msg: >-
+          No address for {{ inventory_hostname }}. Copy inventory/hosts.example.yml
+          to inventory/hosts.yml and set ansible_host.
+        quiet: true
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Check for an existing download
+      ansible.builtin.stat:
+        path: "{{ artifact_dir }}/info.json"
+      delegate_to: localhost
+      register: existing_info
+
+    - name: Stop here, this backup is already downloaded
+      ansible.builtin.meta: end_host
+      when: existing_info.stat.exists
+
+    - name: Detect boot mode
+      ansible.builtin.stat:
+        path: /sys/firmware/efi
+      register: efi_dir
+
+    - name: Find the disk that holds / and its exact size
+      ansible.builtin.shell: |
+        set -o pipefail
+        disk="/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")"
+        lsblk -bdno SIZE "$disk"
+      args:
+        executable: /bin/bash
+      register: disk_size
+      changed_when: false
+
+    - name: Collect running services
+      ansible.builtin.service_facts:
+
+    - name: Remember the services that must work after restore
+      ansible.builtin.set_fact:
+        app_services: >-
+          {{ ansible_facts.services | dict2items
+             | selectattr('value.state', 'equalto', 'running')
+             | map(attribute='key')
+             | select('match', '^(apache2|nginx|mysql|mariadb|php.*-fpm)\.service$')
+             | list }}
+
+    - name: Install ReaR and the ISO tools
+      ansible.builtin.apt:
+        name: [rear, xorriso, isolinux, syslinux-common]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the directory for the post-recovery hook
+      ansible.builtin.file:
+        path: /usr/local/share/alienable
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the post-recovery hook (network fix on other hardware)
+      ansible.builtin.copy:
+        src: post-recovery.sh
+        dest: /usr/local/share/alienable/post-recovery.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Record the source platform for the post-recovery hook
+      ansible.builtin.copy:
+        content: "{{ ansible_system_vendor }}\n"
+        dest: /usr/local/share/alienable/source-vendor
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure ReaR
+      ansible.builtin.template:
+        src: local.conf.j2
+        dest: /etc/rear/local.conf
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Check for an ISO already built for this backup_id
+      ansible.builtin.stat:
+        path: "{{ iso_path }}"
+      register: remote_iso
+
+    - name: Build the backup
+      when: not remote_iso.stat.exists
+      block:
+        - name: Dump all databases consistently (ends up inside the backup)
+          ansible.builtin.shell: |
+            set -o pipefail
+            mkdir -p -m 700 /var/lib/alienable
+            mysqldump --all-databases --single-transaction --routines --events --triggers \
+              | gzip > /var/lib/alienable/mysql-all.sql.gz.tmp
+            mv /var/lib/alienable/mysql-all.sql.gz.tmp /var/lib/alienable/mysql-all.sql.gz
+          args:
+            executable: /bin/bash
+          changed_when: true
+          when: app_services | select('match', '^(mysql|mariadb)') | list | length > 0
+
+        - name: Run rear mkbackup (always mkbackup, never mkrescue, with iso://)
+          ansible.builtin.command: rear -v mkbackup
+          args:
+            creates: "{{ iso_path }}"
+          async: 7200
+          poll: 30
+
+    - name: Download the ISO (checksum-verified by fetch)
+      ansible.builtin.fetch:
+        src: "{{ iso_path }}"
+        dest: "{{ artifact_dir }}/"
+        flat: true
+        validate_checksum: true
+
+    - name: Write info.json
+      ansible.builtin.copy:
+        dest: "{{ artifact_dir }}/info.json"
+        mode: "0600"
+        content: "{{ info | to_nice_json }}\n"
+      delegate_to: localhost
+      vars:
+        info:
+          backup_id: "{{ backup_id }}"
+          hostname: "{{ ansible_hostname }}"
+          os: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
+          iso: "{{ iso_prefix }}.iso"
+          boot_mode: "{{ 'uefi' if efi_dir.stat.exists else 'bios' }}"
+          system_vendor: "{{ ansible_system_vendor }}"
+          product_uuid: "{{ ansible_product_uuid }}"
+          disk_size_bytes: "{{ disk_size.stdout | trim | int }}"
+          services: "{{ app_services }}"
+
+    - name: Remove the ISO and the dump from the server
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ iso_path }}"
+        - /var/lib/alienable/mysql-all.sql.gz
+      when: cleanup_remote | bool
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: "Downloaded {{ iso_prefix }}.iso ({{ 'UEFI' if efi_dir.stat.exists else 'BIOS' }}) to {{ artifact_dir }}"

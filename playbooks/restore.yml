@@ -1,0 +1,220 @@
+---
+- name: Restore the backup into VirtualBox
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    artifact_dir: "{{ artifacts_root }}/{{ source_host }}/{{ backup_id }}"
+    vm_ssh_key: "{{ hostvars['restored_vm'].ansible_ssh_private_key_file | default('') | expanduser }}"
+
+  tasks:
+    - name: Load info.json written by backup.yml
+      ansible.builtin.include_vars:
+        file: "{{ artifact_dir }}/info.json"
+        name: info
+
+    - name: Derive VM settings
+      ansible.builtin.set_fact:
+        iso_file: "{{ artifact_dir }}/{{ info.iso }}"
+        vm_name: "alienable-{{ info.hostname }}-{{ backup_id }}"
+        vm_disk: "{{ vm_basefolder }}/alienable-{{ info.hostname }}-{{ backup_id }}/disk.vdi"
+
+    - name: Look up the VM
+      ansible.builtin.command: VBoxManage showvminfo {{ vm_name }} --machinereadable
+      register: vm_info
+      changed_when: false
+      failed_when: false
+
+    - name: Create the VM
+      when: vm_info.rc != 0
+      block:
+        - name: Register the VM
+          ansible.builtin.command: >
+            VBoxManage createvm --name {{ vm_name }} --ostype Ubuntu_64
+            --basefolder "{{ vm_basefolder }}" --register
+          changed_when: true
+
+        - name: Firmware, RAM, CPU, NAT network, boot order disk -> DVD
+          ansible.builtin.command:
+            argv:
+              - VBoxManage
+              - modifyvm
+              - "{{ vm_name }}"
+              - --firmware
+              - "{{ 'efi' if info.boot_mode == 'uefi' else 'bios' }}"
+              - --memory
+              - "{{ vm_memory_mb }}"
+              - --cpus
+              - "{{ vm_cpus }}"
+              - --ioapic
+              - "on"
+              - --rtcuseutc
+              - "on"
+              - --graphicscontroller
+              - vmsvga
+              - --nic1
+              - nat
+              - --nictype1
+              - 82540EM
+              - --natpf1
+              - "ssh,tcp,127.0.0.1,{{ vm_ssh_port }},,22"
+              - --natpf1
+              - "http,tcp,127.0.0.1,{{ vm_http_port }},,80"
+              - --boot1
+              - disk
+              - --boot2
+              - dvd
+              - --boot3
+              - none
+              - --boot4
+              - none
+          changed_when: true
+
+        - name: Add a SATA controller (disk shows up as /dev/sda, like on most cloud servers)
+          ansible.builtin.command: >
+            VBoxManage storagectl {{ vm_name }} --name SATA --add sata
+            --controller IntelAhci --portcount 2
+          changed_when: true
+
+        - name: Create a disk with exactly the server's size
+          ansible.builtin.command: >
+            VBoxManage createmedium disk --filename "{{ vm_disk }}"
+            --sizebyte {{ info.disk_size_bytes }} --format VDI
+          args:
+            creates: "{{ vm_disk }}"
+
+        - name: Attach the disk
+          ansible.builtin.command: >
+            VBoxManage storageattach {{ vm_name }} --storagectl SATA
+            --port 0 --device 0 --type hdd --medium "{{ vm_disk }}"
+          changed_when: true
+
+        - name: Look up the new VM
+          ansible.builtin.command: VBoxManage showvminfo {{ vm_name }} --machinereadable
+          register: vm_info
+          changed_when: false
+
+    - name: Read the restore marker
+      ansible.builtin.command: VBoxManage getextradata {{ vm_name }} alienable/restored
+      register: restore_marker
+      changed_when: false
+
+    - name: Recover the backup into the VM
+      when: backup_id not in restore_marker.stdout
+      block:
+        - name: Power off a VM left running by an interrupted run
+          ansible.builtin.command: VBoxManage controlvm {{ vm_name }} poweroff
+          when: "'VMState=\"running\"' in vm_info.stdout"
+          changed_when: true
+
+        - name: Insert the ISO
+          ansible.builtin.command: >
+            VBoxManage storageattach {{ vm_name }} --storagectl SATA
+            --port 1 --device 0 --type dvddrive --medium "{{ iso_file }}"
+          changed_when: true
+
+        - name: Boot (the ISO runs "rear recover" unattended, then reboots)
+          ansible.builtin.command: VBoxManage startvm {{ vm_name }} --type headless
+          changed_when: true
+
+        - name: Wait for SSH on the restored system
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: "{{ vm_ssh_port }}"
+            search_regex: OpenSSH
+            delay: 60
+            timeout: "{{ restore_timeout_s }}"
+
+        - name: Confirm it is the restored system, not the rescue system
+          ansible.builtin.command:
+            argv: "{{ ['ssh'] + (['-i', vm_ssh_key] if vm_ssh_key else []) + ssh_args }}"
+          vars:
+            ssh_args:
+              - -p
+              - "{{ vm_ssh_port | string }}"
+              - -o
+              - BatchMode=yes
+              - -o
+              - StrictHostKeyChecking=no
+              - -o
+              - UserKnownHostsFile=/dev/null
+              - root@127.0.0.1
+              - test ! -e /etc/rear-release
+          register: restored_check
+          until: restored_check.rc == 0
+          retries: 30
+          delay: 10
+          changed_when: false
+
+        - name: Eject the ISO
+          ansible.builtin.command: >
+            VBoxManage storageattach {{ vm_name }} --storagectl SATA
+            --port 1 --device 0 --type dvddrive --medium emptydrive --forceunmount
+          changed_when: true
+
+        - name: Mark the VM as restored
+          ansible.builtin.command: VBoxManage setextradata {{ vm_name }} alienable/restored {{ backup_id }}
+          changed_when: true
+
+    - name: Read the VM state
+      ansible.builtin.command: VBoxManage showvminfo {{ vm_name }} --machinereadable
+      register: vm_state
+      changed_when: false
+
+    - name: Make sure the VM is running
+      ansible.builtin.command: VBoxManage startvm {{ vm_name }} --type headless
+      when: "'VMState=\"running\"' not in vm_state.stdout"
+      changed_when: true
+
+    - name: Wait for SSH
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ vm_ssh_port }}"
+        search_regex: OpenSSH
+        timeout: 600
+
+- name: Verify the restored copy
+  hosts: restored
+  gather_facts: true
+
+  vars:
+    artifact_dir: "{{ artifacts_root }}/{{ source_host }}/{{ backup_id }}"
+
+  tasks:
+    - name: Load info.json
+      ansible.builtin.include_vars:
+        file: "{{ artifact_dir }}/info.json"
+        name: info
+
+    - name: Never run against the original server
+      ansible.builtin.assert:
+        that: ansible_product_uuid != info.product_uuid | default('')
+        fail_msg: "{{ inventory_hostname }} has the source server's product UUID: this is the original server"
+
+    - name: Start the services that ran on the server
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+      loop: "{{ info.services }}"
+
+    - name: Check the databases
+      ansible.builtin.command: mysqlcheck --all-databases --check --silent
+      changed_when: false
+      when: info.services | select('match', '^(mysql|mariadb)') | list | length > 0
+
+    - name: The website must answer through the port forward
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ vm_http_port }}/"
+        follow_redirects: none
+        status_code: [200, 301, 302, 403]
+      delegate_to: localhost
+      when: info.services | select('match', '^(apache2|nginx)') | list | length > 0
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "{{ info.hostname }} from {{ info.backup_id }} runs in the VM"
+          - "Services running: {{ info.services | join(', ') }}"
+          - "SSH: ssh -p {{ vm_ssh_port }} root@127.0.0.1   Web: http://127.0.0.1:{{ vm_http_port }}/"
+          - "The pre-backup database dump is in /var/lib/alienable/ on the copy."
